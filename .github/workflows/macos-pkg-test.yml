@@ -1,0 +1,69 @@
+# One-off test of the cross-built macOS packages (build_release.bat) on GitHub's macOS runners.
+# Lives only on a throwaway orphan branch of the fork (see README.md), next to the .pkg, the .tar.xz and
+# test_avs.c; it runs when that branch is pushed. Not for the AviSynth repository.
+name: macOS package test
+
+on:
+  push:
+    branches: [macos-pkg-test]
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]   # Apple silicon, Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n machdep.cpu.brand_string
+          ls -la
+
+      - name: The files (lipo, codesign, otool)
+        run: |
+          mkdir files && tar -xJf *.tar.xz -C files
+          for f in $(find files -name '*.dylib' -type f); do
+            echo "== ${f##*/}"; lipo -info "$f"; codesign -dv "$f" 2>&1 | grep -E 'Format|Signature' || true
+          done
+          otool -L $(find files -name 'libavisynth.3*.dylib' -type f)
+          otool -D $(find files -name 'libavisynth.3*.dylib' -type f)
+
+      - name: The installer, read by Apple's own tools (pkgutil, lsbom)
+        run: |
+          pkgutil --check-signature *.pkg || true    # unsigned, as the official ones
+          pkgutil --expand *.pkg expanded
+          ls -laR expanded | head -40
+          lsbom -p MUGsfcl "expanded/AviSynth+.pkg/Bom"
+          cat "expanded/AviSynth+.pkg/PackageInfo"
+
+      - name: Install
+        run: |
+          sudo installer -verbose -pkg *.pkg -target /
+          pkgutil --pkgs | grep -i avisynth
+          pkgutil --files "$(pkgutil --pkgs | grep -i avisynth | head -1)"
+          ls -la /usr/local/lib /usr/local/lib/avisynth /usr/local/include/avisynth
+
+      - name: Run the test program (native)
+        run: |
+          clang -std=c11 -Wall -O1 -I/usr/local/include/avisynth test_avs.c -L/usr/local/lib -lavisynth \
+                -Wl,-rpath,/usr/local/lib -o test_avs
+          ./test_avs || { rc=$?; echo "exit code $rc, again under lldb:";
+            lldb --batch -o run -k "thread backtrace all" -k "register read" -k "disassemble -p -c 12" -k quit -- ./test_avs;
+            exit $rc; }
+
+      - name: Run the x86_64 half under Rosetta 2 (Apple silicon only)
+        if: runner.arch == 'ARM64'
+        continue-on-error: true
+        run: |
+          sudo softwareupdate --install-rosetta --agree-to-license || true
+          clang -arch x86_64 -std=c11 -O1 -I/usr/local/include/avisynth test_avs.c -L/usr/local/lib -lavisynth \
+                -Wl,-rpath,/usr/local/lib -o test_avs_x86_64
+          arch -x86_64 ./test_avs_x86_64 || { rc=$?; echo "exit code $rc, again under lldb:";
+            arch -x86_64 lldb --batch -o run -k "thread backtrace all" -k quit -- ./test_avs_x86_64;
+            exit $rc; }
